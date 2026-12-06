@@ -1,11 +1,18 @@
 import React from 'react';
 import { vi, describe, it, expect, beforeEach } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import dayjs from 'dayjs';
 import { type FetchResponse, openmrsFetch } from '@openmrs/esm-framework';
 import { renderWithSwr } from 'tools';
 import { type Appointment, AppointmentStatus, AppointmentKind } from '../../types';
-import DailyCalendarView from './daily-calendar-view.component';
+import DailyCalendarView, { BUSY_HOUR_THRESHOLD } from './daily-calendar-view.component';
+
+// The framework's test mock has no getDefaultCalendar; leaving it unset falls back to the Gregorian calendar
+vi.mock('@openmrs/esm-framework', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  getDefaultCalendar: vi.fn(),
+}));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -129,5 +136,91 @@ describe('DailyCalendarView', () => {
 
     await screen.findByText('John Wilson');
     await screen.findByText('Jane Smith');
+  });
+
+  describe('busy hours', () => {
+    const appointmentsAt = (time: string, count: number, namePrefix: string) =>
+      Array.from({ length: count }, (_, i) =>
+        mockAppointment({
+          uuid: `${namePrefix}-${i}`,
+          patient: {
+            identifier: `ID-${namePrefix}-${i}`,
+            name: `${namePrefix} patient ${i + 1}`,
+            uuid: `${namePrefix}-${i}`,
+          },
+          startDateTime: new Date(`2026-06-09T${time}`).getTime() + i * 5 * 60 * 1000,
+        }),
+      );
+
+    const busyHour = appointmentsAt('09:00:00', BUSY_HOUR_THRESHOLD + 1, 'Morning');
+    const quietHour = appointmentsAt('14:00:00', BUSY_HOUR_THRESHOLD, 'Afternoon');
+
+    beforeEach(() => {
+      mockOpenmrsFetch.mockResolvedValue({ data: [...busyHour, ...quietHour] } as FetchResponse);
+    });
+
+    it(`offers a table only for hours with more than ${BUSY_HOUR_THRESHOLD} appointments`, async () => {
+      renderWithSwr(<DailyCalendarView {...defaultProps} />);
+
+      const openInTable = await screen.findAllByRole('button', { name: /open in table/i });
+      expect(openInTable).toHaveLength(1);
+      expect(openInTable[0]).toHaveAccessibleDescription('9 AM');
+    });
+
+    it("opens a table listing exactly that hour's appointments", async () => {
+      const user = userEvent.setup();
+      renderWithSwr(<DailyCalendarView {...defaultProps} />);
+
+      await user.click(await screen.findByRole('button', { name: /open in table/i }));
+
+      const table = screen.getByRole('table');
+      expect(within(table).getAllByRole('row')).toHaveLength(busyHour.length + 1);
+      busyHour.forEach(({ patient }) => expect(within(table).getByText(patient.name)).toBeInTheDocument());
+      expect(within(table).queryByText(/Afternoon patient/)).not.toBeInTheDocument();
+      expect(screen.queryByText('2 PM')).not.toBeInTheDocument();
+    });
+
+    it('returns to the same day and puts focus back on the hour when Back to day is clicked', async () => {
+      const user = userEvent.setup();
+      renderWithSwr(<DailyCalendarView {...defaultProps} />);
+
+      await user.click(await screen.findByRole('button', { name: /open in table/i }));
+      await user.click(screen.getByRole('button', { name: /back to day/i }));
+
+      expect(screen.queryByRole('table')).not.toBeInTheDocument();
+      expect(screen.getByText('9 AM')).toBeInTheDocument();
+      expect(screen.getByText('2 PM')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /open in table/i })).toHaveFocus();
+      expect(mockOpenmrsFetch.mock.calls.every(([url]) => String(url).includes('2026-06-09'))).toBe(true);
+    });
+
+    it('scrolls the hour back to where it was on screen when Back to day is clicked', async () => {
+      const user = userEvent.setup();
+      renderWithSwr(<DailyCalendarView {...defaultProps} />);
+      const scrollTopSetter = vi.spyOn(document.scrollingElement, 'scrollTop', 'set');
+
+      // The button is 120px from the top of the screen when the table is opened...
+      const openInTable = await screen.findByRole('button', { name: /open in table/i });
+      vi.spyOn(openInTable, 'getBoundingClientRect').mockReturnValue({ top: 120 } as DOMRect);
+      await user.click(openInTable);
+
+      // ...and 400px down once the day is back, because the shorter table reset the scroll position
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ top: 400 } as DOMRect);
+      await user.click(screen.getByRole('button', { name: /back to day/i }));
+
+      expect(scrollTopSetter).toHaveBeenCalledWith(280);
+    });
+
+    it('closes the table when another day is selected', async () => {
+      const user = userEvent.setup();
+      const { rerender } = renderWithSwr(<DailyCalendarView {...defaultProps} />);
+
+      await user.click(await screen.findByRole('button', { name: /open in table/i }));
+      expect(screen.getByRole('table')).toBeInTheDocument();
+
+      rerender(<DailyCalendarView calendarSelectedDate={dayjs('2026-06-10')} />);
+
+      expect(screen.queryByRole('table')).not.toBeInTheDocument();
+    });
   });
 });

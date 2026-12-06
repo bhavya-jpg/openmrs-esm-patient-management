@@ -94,3 +94,8 @@
   @include type.type-style('label-01');
   color: colors.$gray-50;
 }
+
+.hourActions {
+  display: flex;
+  justify-content: flex-end;
+}
